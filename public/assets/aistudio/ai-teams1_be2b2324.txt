@@ -1,0 +1,243 @@
+App name: ai-teams
+description: "ai-teams" is a react SPA with express and sqlite database backend that gives the user the ability to easly and effectivly create teams of AI-agents with various types of workflows where the user can manage llms providers, llms, embedders, re-rankers, agents, agents tools, agents MCPs, agents skills, sessions,..etc. (and,  in the next version, mange knoledgebase supported by local files storage with agentic hybrid RAG)
+
+Using node js, and the **latest version** of the following packages:
+express
+knex
+better-sqlite3
+sqlite-vec
+dotenv
+zod
+handlebars (use it to create agents system prompts templates)
+react
+
++ any other needed packages or dev dependencies using **latest version**
+
+I want to create modular and extensible SPA app named "ai-teams" where the user can manage:
+LLM's providers,
+LLMs,
+embedding LLMs,
+re-ranking LLMs, 
+agents teams,
+agents, 
+tools, 
+MCPs, 
+skills,
+sessions
+sessions messages
+agents memories
+
+and later **in the next version** we will add knowledge base (categories, tags, contents, medias=uploads) with agentic hybrid RAG (using sqlite-vec) with reindexing when the embedding model is changed, giving the user the ability to set the new dimensions and will add needed tools. Contents are mainly markdown, pdfs, plain text, and html. 
+
+* providers:
+- id: autoincrement unique integer primary key
+- provider_id: string unique not null
+- display_name: string unique not null
+- base_url: string unique not null
+- api_key: string default null
+- compatible_with: string (enum one of: ["openai", "anthropic", "google", "none"])
+- is_local: boolean default false
+- description: text default null
+
+providers can be remote cloud providers (like: openai, anthropic, google, openai-compatibe, anthropic-compatibe, ..) or local (like: llama-cpp, ollama, lm-studio)
+
+(for testing during development the developer can use fake providers)
+
+* llms:
+- id: autoincrement unique integer primary key
+- provider: integer not null indexed foriegn key refer to providers(id) on update cascade on delete cascade
+- llm_id: string not null
+- display_name: string unique not null
+- context_size: integer not null
+- is_reasoner: boolean default true
+- has_vision_capability: boolean default false
+- trained_tool_calling: boolean default true
+- description: text default null
+
+* tools: (tools are files in a special directory and this table is always in sync with them - syncronization happen at the start of the app and when a new tool is added to the tools folder - use watch)
+- id: autoincrement unique integer primary key
+- name: string unique not null
+- description: text default not null
+
+every tool's file include exported object that comply with the following schema:
+{
+    name: string unique,
+    description: text,
+    inputsSchema: inputs zod schema,
+    pre: async function to execute before execution of execu (optional),
+    execu: async function to execute (required),
+    after: async function to execute after execution of execu(optional)
+    require_aproval: boolean not null (when true it activate a request to the user to accept or prevent running the execution)
+}
+
+When an agent request a tool calling, the app:
+1- make sure it is available for that agent and it is present as one of tools, if not return back a message to notify the agent not to invent tools and what tools are available
+2- validate the inputs and if validation failed return back a message to notify the agent what validation errors and what the tool expect
+3- parse the inputs
+4- if require_approval = true, ask the user (if the user accepted continue, otherwize prevent execution with optional message back from the tool written by the user or auto message back to the agent that the system prevented this tool execution)
+5-and execute pre function if any
+4- execute execu function
+5- execute after function if any
+6- return back the result message 
+
+pre-made tools:
+
+- delegate: used by agent to delegate a task to another agent in its own contacts (takes:agent)
+- ask: used by agent to ask another agent a question in its own contacts (takes:agent and question)
+- bash: used by agent to execute commands
+- read_file (with optional start_line / end_line): used by agent to read all or part of a file in a given path
+- list: used by agent to list files and folders in a given path
+- update_file (with optional start_line / end_line): used by agent to update all or part of a file in a given path
+- find_in_file: used by agent to find a given term or query in a file in a given path.
+- replace_in_file: used by agent to find and replace a given term or query with another in a file in a given path.
+- fetch_url (HTTP fetch + readable text/Markdown extraction)
+- search_web (backed by configurable search provider settings: Brave, Tavily, Serper, self-hosted SearXNG, or DuckDuckGo fallback).
+- create_subagent: used by agent to create subagent/s
+- add_memory: used by the agent to create a new memory as object {category: optional, tags: optional, memo: required}
+- search_memories: used by the agent to search by category, tag, keyword.
+- update_memory:
+- delete_memory: used by the agent to delete a memory (In real; it do a soft delete not a real delete)
+- remind_me: a tool used by agent to ask memories_agent. (memories_agent: is an agent that is responsible ONLY for managing agents memories and it has ONLY the tools needed for this purpose)
+
+- knowledge_sql: a tool used agent to manage knowledge base (in the next version)
+
+* agents:
+- id: autoincrement unique integer primary key
+- name: string unique not null
+- description: text default null
+- llm: integer not null indexed foriegn key refer to llms(id) on update cascade on delete restrict
+- directions: text default null (auto injected into the agent's system prompt)
+- output_schema: json default null
+- output_type: enum ("text", "json")
+- output_directions: text default null
+- max_output: integer default null
+- temperature: decimal default 0.6
+- note: text default null
+
+* agents_tools:
+- agent: integer not null indexed foriegn key refer to agents(id) on update cascade on delete cascade
+- tool: integer not null indexed foriegn key refer to tools(id) on update cascade on delete cascade
+composite unique primary key (agent, tool)
+
+* agents_contacts:
+- agent: integer not null indexed foriegn key refer to agents(id) on update cascade on delete cascade
+- contact: integer not null indexed foriegn key refer to agents(id) on update cascade on delete cascade
+- ask_or_delegate: string enum(["ask", "delegate"])
+
+
+* teams:
+- id: autoincrement unique integer primary key
+- name: string unique not null
+- description: text default null
+- type: string (enum one of: ["Sequential", "Hierarchical", "Autonomous"])
+- leader_agent: integer default null indexed foriegn key refer to agents(id) on update cascade on delete restrict
+
+Sequential: Tasks run one after another in order, passing each step's output to the next agent. Best for linear, predictable pipelines.
+Hierarchical: A manager agent oversees the crew, assigns tasks based on agent roles, and reviews outputs before moving forward. Best for complex tasks needing supervision and delegation
+Autonomous: Agents independently decide execution strategies, collaborate, and delegate work dynamically based on expertise and task status
+
+* teams_agents:
+- team: integer not null indexed foriegn key refer to agents(id) on update cascade on delete cascade
+- agent: integer not null indexed foriegn key refer to agents(id) on update cascade on delete cascade
+composite unique primary key (team, agent)
+agent <> team.leader_agent (the leader agent can not be on of the team workers agents
+
+When team type is Sequential there is no leader and agents working flow in the order the user add them: 
+user_request => agent1 => agent2 => agent3 => ...  final_answer
+here every agent will give his answer either to the source preceed agent or to the next agent
+
+When team type is Hierarchical there is a leader agent which recieve the user task then it evaluate it (and may be beark in into subtasks then give every subtask to the suitable subagents. The subagent returns back its answer to the leader, the leader can send multi subtasks to muti subagents or can work in series giving only one task to a sub agent then deciding what to do next... in both cases, the leader is the agent how give the final answer to the user. (every sub agent does not know anything about other sub agents (it deals only with the leader)
+
+When team type is Autonomous, there is no leader, and every agent can ask or answer back to any other agent (every agent knows about the presence of other sub agents)
+Here every agent can send private message to other sub agent where only that agent read it.
+Also every agent can send public message to other sub agent where every agent in the team can read it.
+Also every agent can send public message to all sub agents where every agent in the team will read it.
+
+
+* memories:
+id: autoincrement unique integer primary key
+- agent: integer not null indexed foriegn key refer to agents(id) on update cascade on delete cascade
+- category: string default null indexed
+- tags: string default null
+- memo: string not null
+- created_at:
+- updated_at:
+
+* sessions: (table structure is a suggestion and you can modify it to create a working app)
+- id: autoincrement unique integer primary key
+- title: string not null unique
+- team: integer not null indexed foriegn key refer to sessions(id) on update cascade on delete cascade
+
+* messages: (table structure is a suggestion and you can modify it to create a working app)
+- id: autoincrement unique integer primary key
+- session: integer not null indexed foriegn key refer to sessions(id) on update cascade on delete cascade
+- role: enum(user, assistant, tool)
+- agent: integer default null indexed foriegn key refer to agents(id) on update cascade on delete cascade
+- tool: integer default null indexed foriegn key refer to tools(id) on update cascade on delete cascade
+- content:
+- to_agent: integer default null indexed foriegn key refer to agents(id) on update cascade on delete cascade (used to filter message to get a specific agent history messages)
+ - created_at:
+
+* compactions:  (table structure is a suggestion and you can modify it to create a working app)
+- session: integer not null indexed foriegn key refer to sessions(id) on update cascade on delete cascade
+- agent: integer default null indexed foriegn key refer to agents(id) on update cascade on delete cascade
+- history: text 
+ - created_at:
+
+
+Below is a suggested system prompt template (you can modify it or replace it to make the app works in the best way):
+
+{{direction}}
+
+{{#if history}}
+Here is the chat history:
+{{history}}
+{{/if}}
+
+
+{{#if has_ask_tool}}
+{{#if coworkers}}
+You can ask one of your coworkers which are described below. Direct your question to the suitable coworker chosen depending on its expertise and its description:
+{{#each coworkers}}
+ - {{this.name}}: {{this.description}}\n
+{{/each}}
+{{/if}}
+{{/if}}
+
+{{#if has_delegate_tool}}
+{{#if coworkers}}
+You can delegate a task to one of your coworkers which are described below. . Delegate to the suitable coworker chosen depending on its expertise and its description:
+{{#each coworkers}}
+ - {{this.name}}: {{this.description}}\n
+{{/each}}
+{{/if}}
+{{/if}}
+
+{{#if tools}}
+You have access to the following tools:
+[{{#each tools}}
+ - {{this.signature}},\n
+{{/each}}]
+{{/if}}
+
+{{#if output_directions}}
+{{output_directions}}
+{{/if}}
+
+{{#if output_schema}}
+{{#if output_type = "json"}}
+Your response must be a valid json that strictly comply with the following template:
+{{else}}
+Your response must strictly comply with the following template:
+{{output_schema}}
+{{/if}}
+{{/if}}
+
+frontend: modern design and easy to use SPA using react with dark and light themes than can be toggled (dark is the default). The app permit the user for various CRUD operations (every relating field is a link that is clicked it will open the view of related record). Important: during creating or updating, relation field can be chosen from a dropdown which is filtered by the entered charters (the user should never need to remember ids).
+Every list is paginated (default page size is: 10) with various search/filter capabilities.
+
+Chat view show real time responses (compaction can be executed by the user or it auto executed when history size reach a specified percentage of window context size)
+
+The code must be clearly explained with typical comments
+
+The app must include a folder named docs in which there is detailed documentation and user manula.  

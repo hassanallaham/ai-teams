@@ -1,0 +1,8 @@
+{
+  "name": "ai-teams",
+  "description": "Modular multi-agent AI orchestration workbench for managing LLM providers, unified models, remote MCPs, skills, watched tools, teams, memories, and real-time streaming sessions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
