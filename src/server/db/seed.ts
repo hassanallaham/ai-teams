@@ -168,10 +168,8 @@ export async function seedDatabase(): Promise<void> {
     }
   }
 
-  // 5. Seed Starter Skill, Agents, and Team (if no user teams exist yet)
-  const existingTeams = await db('teams').count<{ count: number }>('id as count').first();
-  if ((!existingTeams || Number(existingTeams.count) === 0) && defaultNormalLlm) {
-    // Starter Skill
+  // 5. Seed Starter Skill, Example Agents, Example Teams (Sequential, Hierarchical, Autonomous), and Sessions
+  if (defaultNormalLlm) {
     let starterSkill = await db('skills').where({ name: 'structured-analysis' }).first();
     if (!starterSkill) {
       const [sid] = await db('skills').insert({
@@ -187,74 +185,222 @@ export async function seedDatabase(): Promise<void> {
       starterSkill = await db('skills').where({ id: sid }).first();
     }
 
-    // Starter Agents
-    let analyst = await db('agents').where({ name: 'Research Analyst' }).first();
-    if (!analyst) {
+    const ensureExampleAgent = async (spec: {
+      name: string;
+      description: string;
+      directions: string;
+      temperature: number;
+      note?: string;
+      toolNames: string[];
+      skillIds?: number[];
+    }) => {
+      const existing = await db('agents').where({ name: spec.name }).first();
+      if (existing) return existing;
+
       const [aid] = await db('agents').insert({
-        name: 'Research Analyst',
-        description: 'Gathers context, checks workspace files or web sources, and synthesizes structured findings.',
+        name: spec.name,
+        description: spec.description,
         llm: defaultNormalLlm.id,
-        directions:
-          'You are Research Analyst. Investigate the user request thoroughly, use tools when factual inspection helps, and produce concise, well-cited findings for your team.',
+        directions: spec.directions,
         output_type: 'text',
-        temperature: 0.4,
+        temperature: spec.temperature,
         is_system: false,
+        note: spec.note ?? null,
       });
-      analyst = await db('agents').where({ id: aid }).first();
 
-      const analystTools = await db('tools')
-        .whereIn('name', ['list', 'read_file', 'search_web', 'remind_me'])
-        .select('id');
-      for (const tool of analystTools) {
-        await db('agents_tools')
-          .insert({ agent: analyst.id, tool: tool.id })
-          .onConflict(['agent', 'tool'])
-          .ignore();
+      if (spec.toolNames.length > 0) {
+        const matchedTools = await db('tools').whereIn('name', spec.toolNames).select('id');
+        for (const tool of matchedTools) {
+          await db('agents_tools')
+            .insert({ agent: aid, tool: tool.id })
+            .onConflict(['agent', 'tool'])
+            .ignore();
+        }
       }
-      if (starterSkill) {
-        await db('agents_skills')
-          .insert({ agent: analyst.id, skill: starterSkill.id })
-          .onConflict(['agent', 'skill'])
-          .ignore();
+
+      if (spec.skillIds?.length) {
+        for (const skillId of spec.skillIds) {
+          await db('agents_skills')
+            .insert({ agent: aid, skill: skillId })
+            .onConflict(['agent', 'skill'])
+            .ignore();
+        }
       }
+
+      return db('agents').where({ id: aid }).first();
+    };
+
+    // --- Sequential Example Agents ---
+    const analyst = await ensureExampleAgent({
+      name: 'Research Analyst',
+      description: 'Gathers context, checks workspace files or web sources, and synthesizes structured findings.',
+      directions:
+        'You are Research Analyst. Investigate the user request thoroughly, use tools when factual inspection helps, and produce concise, well-cited findings for your team.',
+      temperature: 0.4,
+      note: 'Starter agent for Sequential pipeline.',
+      toolNames: ['list', 'read_file', 'search_web', 'remind_me'],
+      skillIds: starterSkill ? [starterSkill.id] : [],
+    });
+
+    const writer = await ensureExampleAgent({
+      name: 'Technical Writer',
+      description: 'Transforms analysis into polished, clear, actionable final deliverables.',
+      directions:
+        'You are Technical Writer. Review the incoming findings and craft a crisp, structured, user-ready response.',
+      temperature: 0.5,
+      note: 'Starter agent for Sequential pipeline.',
+      toolNames: [],
+    });
+
+    // --- Hierarchical Example Agents ---
+    const engineeringLead = await ensureExampleAgent({
+      name: 'Engineering Lead',
+      description: 'Coordinates isolated engineering specialists, delegates implementation and verification subtasks, and synthesizes final outcomes.',
+      directions:
+        'You are Engineering Lead. Break complex requests into clear subtasks, delegate or ask your isolated specialists (Backend Architect and QA Reviewer) when needed, and synthesize one cohesive answer for the user.',
+      temperature: 0.4,
+      note: 'Starter leader agent for Hierarchical team.',
+      toolNames: ['ask', 'delegate', 'list', 'read_file', 'create_subagent', 'remind_me'],
+      skillIds: starterSkill ? [starterSkill.id] : [],
+    });
+
+    const backendArchitect = await ensureExampleAgent({
+      name: 'Backend Architect',
+      description: 'Designs backend modules, inspects workspace source files, and proposes or edits code safely.',
+      directions:
+        'You are Backend Architect. Inspect relevant server files, design reliable data flows and APIs, and report clear technical specifications or changes back to your team leader.',
+      temperature: 0.3,
+      note: 'Starter worker agent for Hierarchical team.',
+      toolNames: ['list', 'read_file', 'find_in_file', 'update_file', 'replace_in_file'],
+    });
+
+    const qaReviewer = await ensureExampleAgent({
+      name: 'QA Reviewer',
+      description: 'Audits edge cases, validates test coverage, and runs workspace checks (with approval for shell commands).',
+      directions:
+        'You are QA Reviewer. Identify edge cases, security risks, and missing tests in proposed work, and return concise verification findings to your team leader.',
+      temperature: 0.2,
+      note: 'Starter worker agent for Hierarchical team.',
+      toolNames: ['list', 'read_file', 'find_in_file', 'bash'],
+    });
+
+    // --- Autonomous Example Agents ---
+    const productStrategist = await ensureExampleAgent({
+      name: 'Product Strategist',
+      description: 'Evaluates user value, scope trade-offs, and external research while collaborating with peers.',
+      directions:
+        'You are Product Strategist in an Autonomous peer team. Exchange focused messages with teammates using send_message, ask, or delegate, keep scope practical, and conclude with [FINAL_ANSWER] when consensus is reached.',
+      temperature: 0.6,
+      note: 'Starter peer agent for Autonomous team.',
+      toolNames: ['send_message', 'ask', 'delegate', 'search_web', 'fetch_url', 'remind_me'],
+      skillIds: starterSkill ? [starterSkill.id] : [],
+    });
+
+    const systemsDesigner = await ensureExampleAgent({
+      name: 'Systems Designer',
+      description: 'Shapes architecture, component boundaries, and workspace implementation feasibility in peer discussions.',
+      directions:
+        'You are Systems Designer in an Autonomous peer team. Inspect workspace context when helpful, collaborate via send_message/ask, and converge toward practical architectural decisions.',
+      temperature: 0.5,
+      note: 'Starter peer agent for Autonomous team.',
+      toolNames: ['send_message', 'ask', 'delegate', 'list', 'read_file', 'find_in_file'],
+    });
+
+    const securityAuditor = await ensureExampleAgent({
+      name: 'Security Auditor',
+      description: 'Reviews proposals for input validation, secret safety, SSRF/path guards, and least-privilege access.',
+      directions:
+        'You are Security Auditor in an Autonomous peer team. Highlight concrete security risks and mitigations via send_message or ask so the final recommendation is safe by default.',
+      temperature: 0.3,
+      note: 'Starter peer agent for Autonomous team.',
+      toolNames: ['send_message', 'ask', 'list', 'read_file', 'find_in_file'],
+    });
+
+    // Seed useful starter contacts for standalone prompt previews
+    const starterContacts: Array<{ agent: number; contact: number; mode: 'ask' | 'delegate' }> = [
+      { agent: engineeringLead.id, contact: backendArchitect.id, mode: 'delegate' },
+      { agent: engineeringLead.id, contact: qaReviewer.id, mode: 'delegate' },
+      { agent: productStrategist.id, contact: systemsDesigner.id, mode: 'ask' },
+      { agent: productStrategist.id, contact: securityAuditor.id, mode: 'ask' },
+    ];
+    for (const c of starterContacts) {
+      await db('agents_contacts')
+        .insert({ agent: c.agent, contact: c.contact, ask_or_delegate: c.mode })
+        .onConflict(['agent', 'contact', 'ask_or_delegate'])
+        .ignore();
     }
 
-    let writer = await db('agents').where({ name: 'Technical Writer' }).first();
-    if (!writer) {
-      const [wid] = await db('agents').insert({
-        name: 'Technical Writer',
-        description: 'Transforms analysis into polished, clear, actionable final deliverables.',
-        llm: defaultNormalLlm.id,
-        directions:
-          'You are Technical Writer. Review the incoming findings and craft a crisp, structured, user-ready response.',
-        output_type: 'text',
-        temperature: 0.5,
-        is_system: false,
-      });
-      writer = await db('agents').where({ id: wid }).first();
-    }
+    // --- Seed 3 Example Teams (Sequential, Hierarchical, Autonomous) ---
+    const ensureExampleTeam = async (spec: {
+      name: string;
+      description: string;
+      type: 'Sequential' | 'Hierarchical' | 'Autonomous';
+      leader_agent: number | null;
+      max_turns: number;
+      max_handoffs: number;
+      workerIds: number[];
+      starterSessionTitle: string;
+    }) => {
+      const existingTeam = await db('teams').where({ name: spec.name }).first();
+      if (existingTeam) return existingTeam;
 
-    // Starter Sequential Team
-    const [teamId] = await db('teams').insert({
+      const [teamId] = await db('teams').insert({
+        name: spec.name,
+        description: spec.description,
+        type: spec.type,
+        leader_agent: spec.leader_agent,
+        max_turns: spec.max_turns,
+        max_handoffs: spec.max_handoffs,
+      });
+
+      for (let i = 0; i < spec.workerIds.length; i++) {
+        await db('teams_agents')
+          .insert({ team: teamId, agent: spec.workerIds[i], order_index: i })
+          .onConflict(['team', 'agent'])
+          .ignore();
+      }
+
+      await db('sessions').insert({
+        title: spec.starterSessionTitle,
+        team: teamId,
+        status: 'idle',
+        compaction_threshold_pct: 80,
+      });
+
+      return db('teams').where({ id: teamId }).first();
+    };
+
+    await ensureExampleTeam({
       name: 'Research & Synthesis Pipeline',
       description: 'Sequential two-agent crew: Research Analyst investigates first, then Technical Writer polishes the final answer.',
       type: 'Sequential',
       leader_agent: null,
       max_turns: 16,
       max_handoffs: 6,
+      workerIds: [analyst.id, writer.id],
+      starterSessionTitle: 'Welcome Exploration Session',
     });
 
-    await db('teams_agents').insert([
-      { team: teamId, agent: analyst.id, order_index: 0 },
-      { team: teamId, agent: writer.id, order_index: 1 },
-    ]);
+    await ensureExampleTeam({
+      name: 'Engineering Delivery Squad',
+      description: 'Hierarchical team led by Engineering Lead coordinating isolated Backend Architect and QA Reviewer workers.',
+      type: 'Hierarchical',
+      leader_agent: engineeringLead.id,
+      max_turns: 20,
+      max_handoffs: 12,
+      workerIds: [backendArchitect.id, qaReviewer.id],
+      starterSessionTitle: 'Hierarchical Delivery Session',
+    });
 
-    // Starter Session
-    await db('sessions').insert({
-      title: 'Welcome Exploration Session',
-      team: teamId,
-      status: 'idle',
-      compaction_threshold_pct: 80,
+    await ensureExampleTeam({
+      name: 'Autonomous Architecture Council',
+      description: 'Autonomous peer team where Product Strategist, Systems Designer, and Security Auditor collaborate directly.',
+      type: 'Autonomous',
+      leader_agent: null,
+      max_turns: 16,
+      max_handoffs: 10,
+      workerIds: [productStrategist.id, systemsDesigner.id, securityAuditor.id],
+      starterSessionTitle: 'Autonomous Council Session',
     });
   }
 }

@@ -29,6 +29,29 @@ describe('REST API Integration Suite', () => {
     const userManual = await request(app).get('/api/docs/USER_MANUAL.md');
     expect(userManual.status).toBe(200);
     expect(userManual.body.content.length).toBeGreaterThan(50);
+
+    const teams = await request(app).get('/api/teams?page=1&pageSize=20');
+    expect(teams.status).toBe(200);
+    const teamTypes = teams.body.data.map((t: { type: string }) => t.type);
+    expect(teamTypes).toContain('Sequential');
+    expect(teamTypes).toContain('Hierarchical');
+    expect(teamTypes).toContain('Autonomous');
+
+    const agents = await request(app).get('/api/agents?page=1&pageSize=20');
+    expect(agents.status).toBe(200);
+    const agentNames = agents.body.data.map((a: { name: string }) => a.name);
+    for (const expected of [
+      'Research Analyst',
+      'Technical Writer',
+      'Engineering Lead',
+      'Backend Architect',
+      'QA Reviewer',
+      'Product Strategist',
+      'Systems Designer',
+      'Security Auditor',
+    ]) {
+      expect(agentNames).toContain(expected);
+    }
   });
 
   it('handles Providers CRUD with API key masking and mock connection test', async () => {
