@@ -302,6 +302,7 @@ async function executeAgentTurn(params: {
   visibility?: 'user_facing' | 'public_broadcast' | 'public_directed' | 'private';
   toAgentId?: number | null;
   overrideWorkers?: Array<{ id: number; name: string; description: string | null }>;
+  additionalWorkers?: Array<{ id: number; name: string; description: string | null }>;
   excludeCoworkers?: boolean;
   subagentDepth?: number;
   signal: AbortSignal;
@@ -336,6 +337,7 @@ async function executeAgentTurn(params: {
       type: team.type,
       role_instructions: params.roleInstructions,
       overrideWorkers: params.overrideWorkers,
+      additionalWorkers: params.additionalWorkers,
       excludeCoworkers: params.excludeCoworkers,
     },
     compactedHistory: latestCompaction?.history || null,
@@ -361,11 +363,20 @@ async function executeAgentTurn(params: {
       return false;
     })
     .slice(-30)
-    .map((m) => ({
-      role: m.role === 'tool' ? 'tool' : m.role === 'assistant' && m.agent === agentId ? 'assistant' : 'user',
-      content: m.agent_name && m.agent !== agentId ? `[${m.agent_name}]: ${m.content}` : m.content,
-      tool_call_id: m.tool_call_id || undefined,
-    }));
+    .map((m) => {
+      // Historical tool results from prior user turns are folded into assistant context notes
+      // so OpenAI chat completions never receives orphaned role:'tool' messages without tool_calls.
+      if (m.role === 'tool') {
+        return {
+          role: 'assistant' as const,
+          content: `[Prior Tool Output (${m.tool_call_id || 'tool'})]: ${String(m.content || '').slice(0, 1500)}`,
+        };
+      }
+      return {
+        role: m.role === 'assistant' && m.agent === agentId ? ('assistant' as const) : ('user' as const),
+        content: m.agent_name && m.agent !== agentId ? `[${m.agent_name}]: ${m.content}` : m.content,
+      };
+    });
 
   visibleHistory.push({ role: 'user', content: params.incomingPrompt });
 
@@ -706,6 +717,8 @@ export async function runTeamSession(sessionId: number, userPrompt: string): Pro
   });
 
   try {
+    const spawnedByParent = new Map<number, Array<{ id: number; name: string; description: string | null }>>();
+
     // Shared create_subagent implementation bounded by max_subagent_depth
     const makeCreateSubagent =
       (parentAgentId: number, currentDepth: number): ToolContext['createSubagent'] =>
@@ -714,7 +727,14 @@ export async function runTeamSession(sessionId: number, userPrompt: string): Pro
           throw new Error(`Maximum subagent recursion depth (${settings.max_subagent_depth}) reached.`);
         }
         const parentAgent = await db('agents').where({ id: parentAgentId }).first();
-        const targetLlm = subInput.llm_id || parentAgent.llm;
+        let targetLlm = parentAgent.llm;
+        if (subInput.llm_id) {
+          const requestedLlm = await db('llms').where({ id: subInput.llm_id }).first();
+          if (!requestedLlm || requestedLlm.type !== 'normal') {
+            throw new Error(`Requested llm_id ${subInput.llm_id} is not a valid normal chat LLM.`);
+          }
+          targetLlm = requestedLlm.id;
+        }
         const uniqueName = `${subInput.name}_${Date.now().toString().slice(-4)}`;
         const [subId] = await db('agents').insert({
           name: uniqueName,
@@ -740,8 +760,101 @@ export async function runTeamSession(sessionId: number, userPrompt: string): Pro
         for (const t of allowedSubset) {
           await db('agents_tools').insert({ agent: subId, tool: t.id }).onConflict(['agent', 'tool']).ignore();
         }
+
+        const list = spawnedByParent.get(parentAgentId) || [];
+        list.push({ id: subId, name: uniqueName, description: subInput.description });
+        spawnedByParent.set(parentAgentId, list);
+
         return { id: subId, name: uniqueName, inherited_tools: allowedSubset.map((t) => t.name) };
       };
+
+    // Helper to resolve contacts, team workers, and spawned subagents cleanly across workflows
+    const makeScopedContactInvoker = (opts: {
+      caller: { id: number; name: string };
+      teamPool: Array<{ id: number; name: string; description: string | null }>;
+      allowContactsTable: boolean;
+      excludeCoworkers: boolean;
+      currentDepth: number;
+      sendTeamMessage?: ToolContext['sendTeamMessage'];
+      onTurnIncrement?: () => string | null;
+    }): NonNullable<ToolContext['invokeContact']> => {
+      return async ({ targetAgentName, mode, prompt }) => {
+        const limitMsg = opts.onTurnIncrement?.();
+        if (limitMsg) return limitMsg;
+
+        const normalized = targetAgentName.trim().toLowerCase();
+        const ownSubagents = spawnedByParent.get(opts.caller.id) || [];
+
+        let target: { id: number; name: string; description: string | null } | undefined =
+          ownSubagents.find((s) => s.name.toLowerCase() === normalized) ||
+          opts.teamPool.find((w) => w.name.toLowerCase() === normalized && w.id !== opts.caller.id);
+
+        if (!target && opts.allowContactsTable) {
+          const contactRow = await db('agents_contacts')
+            .join('agents', 'agents_contacts.contact', 'agents.id')
+            .where('agents_contacts.agent', opts.caller.id)
+            .andWhere('agents_contacts.ask_or_delegate', mode)
+            .whereRaw('LOWER(agents.name) = ?', [normalized])
+            .select('agents.id', 'agents.name', 'agents.description')
+            .first();
+          if (contactRow) target = contactRow;
+        }
+
+        if (!target) {
+          const available = [
+            ...opts.teamPool.filter((w) => w.id !== opts.caller.id).map((w) => w.name),
+            ...ownSubagents.map((s) => s.name),
+          ];
+          throw new Error(
+            `Target agent "${targetAgentName}" is not reachable via "${mode}".${available.length ? ` Available: ${available.join(', ')}` : ''}`
+          );
+        }
+
+        await db('messages').insert({
+          session: sessionId,
+          role: 'assistant',
+          agent: opts.caller.id,
+          to_agent: target.id,
+          visibility: 'private',
+          status: 'completed',
+          content: `[${mode.toUpperCase()} -> ${target.name}]: ${prompt}`,
+          token_count: estimateTextTokens(prompt),
+        });
+
+        emitSessionEvent(sessionId, 'inter_agent_message', {
+          from_agent: opts.caller.name,
+          to_agent: target.name,
+          visibility: 'private',
+          content: prompt,
+        });
+
+        return executeAgentTurn({
+          sessionId,
+          agentId: target.id,
+          team,
+          roleInstructions: opts.excludeCoworkers
+            ? `You are reporting ONLY to "${opts.caller.name}". Complete the assigned ${mode} and return a clear result.`
+            : `Respond clearly to "${opts.caller.name}" regarding this ${mode} request.`,
+          incomingPrompt: prompt,
+          visibility: 'private',
+          toAgentId: opts.caller.id,
+          overrideWorkers: !opts.excludeCoworkers && opts.teamPool.length > 1 ? opts.teamPool : undefined,
+          excludeCoworkers: opts.excludeCoworkers,
+          subagentDepth: opts.currentDepth + 1,
+          signal: controller.signal,
+          invokeContact: makeScopedContactInvoker({
+            caller: target,
+            teamPool: opts.excludeCoworkers ? [] : opts.teamPool,
+            allowContactsTable: !opts.excludeCoworkers,
+            excludeCoworkers: opts.excludeCoworkers,
+            currentDepth: opts.currentDepth + 1,
+            sendTeamMessage: opts.sendTeamMessage,
+          }),
+          sendTeamMessage: opts.sendTeamMessage,
+          createSubagent: makeCreateSubagent(target.id, opts.currentDepth + 1),
+        });
+      };
+    };
 
     // 1. SEQUENTIAL WORKFLOW
     if (team.type === 'Sequential') {
@@ -779,8 +892,15 @@ export async function runTeamSession(sessionId: number, userPrompt: string): Pro
           incomingPrompt: currentInput,
           visibility: nextWorker ? 'public_directed' : 'user_facing',
           toAgentId: nextWorker ? nextWorker.id : null,
-          overrideWorkers: prevWorker ? [prevWorker] : [],
+          additionalWorkers: prevWorker ? [prevWorker] : undefined,
           signal: controller.signal,
+          invokeContact: makeScopedContactInvoker({
+            caller: worker,
+            teamPool: prevWorker ? [prevWorker] : [],
+            allowContactsTable: true,
+            excludeCoworkers: false,
+            currentDepth: 0,
+          }),
           createSubagent: makeCreateSubagent(worker.id, 0),
         });
 
@@ -800,51 +920,6 @@ export async function runTeamSession(sessionId: number, userPrompt: string): Pro
       if (!team.leader_agent) throw new Error('Hierarchical team requires a leader_agent.');
       const leader = await db('agents').where({ id: team.leader_agent }).first();
 
-      const invokeWorker = async (params: {
-        targetAgentName: string;
-        mode: 'ask' | 'delegate';
-        prompt: string;
-      }): Promise<string> => {
-        const target = workers.find((w) => w.name.toLowerCase() === params.targetAgentName.toLowerCase());
-        if (!target) {
-          throw new Error(
-            `Worker "${params.targetAgentName}" is not on this team. Available workers: ${workers.map((w) => w.name).join(', ')}`
-          );
-        }
-
-        await db('messages').insert({
-          session: sessionId,
-          role: 'assistant',
-          agent: leader.id,
-          to_agent: target.id,
-          visibility: 'private',
-          status: 'completed',
-          content: `[${params.mode.toUpperCase()} -> ${target.name}]: ${params.prompt}`,
-          token_count: estimateTextTokens(params.prompt),
-        });
-
-        emitSessionEvent(sessionId, 'inter_agent_message', {
-          from_agent: leader.name,
-          to_agent: target.name,
-          visibility: 'private',
-          content: params.prompt,
-        });
-
-        // Strict worker isolation: excludeCoworkers = true so worker has zero knowledge of peers
-        return executeAgentTurn({
-          sessionId,
-          agentId: target.id,
-          team,
-          roleInstructions: `You are a worker agent reporting ONLY to team leader "${leader.name}". Complete the assigned ${params.mode} and return a clear result.`,
-          incomingPrompt: params.prompt,
-          visibility: 'private',
-          toAgentId: leader.id,
-          excludeCoworkers: true,
-          signal: controller.signal,
-          createSubagent: makeCreateSubagent(target.id, 1),
-        });
-      };
-
       await executeAgentTurn({
         sessionId,
         agentId: leader.id,
@@ -854,7 +929,13 @@ export async function runTeamSession(sessionId: number, userPrompt: string): Pro
         visibility: 'user_facing',
         overrideWorkers: workers,
         signal: controller.signal,
-        invokeContact: invokeWorker,
+        invokeContact: makeScopedContactInvoker({
+          caller: leader,
+          teamPool: workers,
+          allowContactsTable: true,
+          excludeCoworkers: true,
+          currentDepth: 0,
+        }),
         createSubagent: makeCreateSubagent(leader.id, 0),
       });
     }
@@ -869,39 +950,6 @@ export async function runTeamSession(sessionId: number, userPrompt: string): Pro
       let promptForNext = userPrompt;
       let completed = false;
 
-      const makeAutonomousContactHandler =
-        (sender: { id: number; name: string }): ToolContext['invokeContact'] =>
-        async ({ targetAgentName, mode, prompt }) => {
-          if (turnCount >= maxTurns) {
-            return `Team max_turns (${maxTurns}) reached; wrap up and provide final output.`;
-          }
-          const target = workers.find((w) => w.name.toLowerCase() === targetAgentName.toLowerCase());
-          if (!target) {
-            throw new Error(`Teammate "${targetAgentName}" not found.`);
-          }
-          turnCount += 1;
-          emitSessionEvent(sessionId, 'inter_agent_message', {
-            from_agent: sender.name,
-            to_agent: target.name,
-            visibility: 'private',
-            content: `[${mode}] ${prompt}`,
-          });
-          return executeAgentTurn({
-            sessionId,
-            agentId: target.id,
-            team,
-            roleInstructions: `You are collaborating autonomously with teammates. Respond to "${sender.name}".`,
-            incomingPrompt: prompt,
-            visibility: 'private',
-            toAgentId: sender.id,
-            overrideWorkers: workers,
-            signal: controller.signal,
-            invokeContact: makeAutonomousContactHandler(target),
-            sendTeamMessage: makeSendTeamMessage(target),
-            createSubagent: makeCreateSubagent(target.id, 1),
-          });
-        };
-
       const makeSendTeamMessage =
         (sender: { id: number; name: string }): ToolContext['sendTeamMessage'] =>
         async ({ target, visibility, content }) => {
@@ -909,6 +957,12 @@ export async function runTeamSession(sessionId: number, userPrompt: string): Pro
             target.toLowerCase() === 'all'
               ? null
               : workers.find((w) => w.name.toLowerCase() === target.toLowerCase()) || null;
+
+          if (target.toLowerCase() !== 'all' && !targetWorker) {
+            throw new Error(
+              `Teammate "${target}" not found in team. Available teammates: ${workers.map((w) => w.name).join(', ')}, or "all".`
+            );
+          }
 
           await db('messages').insert({
             session: sessionId,
@@ -935,6 +989,7 @@ export async function runTeamSession(sessionId: number, userPrompt: string): Pro
         const speaker = workers[nextSpeakerIdx % workers.length];
         turnCount += 1;
 
+        const speakerSendMsg = makeSendTeamMessage(speaker);
         const out = await executeAgentTurn({
           sessionId,
           agentId: speaker.id,
@@ -944,8 +999,22 @@ export async function runTeamSession(sessionId: number, userPrompt: string): Pro
           visibility: 'user_facing',
           overrideWorkers: workers,
           signal: controller.signal,
-          invokeContact: makeAutonomousContactHandler(speaker),
-          sendTeamMessage: makeSendTeamMessage(speaker),
+          invokeContact: makeScopedContactInvoker({
+            caller: speaker,
+            teamPool: workers,
+            allowContactsTable: true,
+            excludeCoworkers: false,
+            currentDepth: 0,
+            sendTeamMessage: speakerSendMsg,
+            onTurnIncrement: () => {
+              if (turnCount >= maxTurns) {
+                return `Team max_turns (${maxTurns}) reached; wrap up and provide final output.`;
+              }
+              turnCount += 1;
+              return null;
+            },
+          }),
+          sendTeamMessage: speakerSendMsg,
           createSubagent: makeCreateSubagent(speaker.id, 0),
         });
 

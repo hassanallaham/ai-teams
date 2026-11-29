@@ -90,7 +90,11 @@ const tool: ToolDefinition<typeof schema> = {
       AbstractText?: string;
       AbstractURL?: string;
       Heading?: string;
-      RelatedTopics?: Array<{ Text?: string; FirstURL?: string }>;
+      RelatedTopics?: Array<{
+        Text?: string;
+        FirstURL?: string;
+        Topics?: Array<{ Text?: string; FirstURL?: string }>;
+      }>;
     };
     if (ddg.AbstractText && ddg.AbstractURL) {
       results.push({
@@ -103,6 +107,13 @@ const tool: ToolDefinition<typeof schema> = {
       if (results.length >= limit) break;
       if (topic.Text && topic.FirstURL) {
         results.push({ title: topic.Text.slice(0, 80), url: topic.FirstURL, snippet: topic.Text });
+      } else if (Array.isArray(topic.Topics)) {
+        for (const sub of topic.Topics) {
+          if (results.length >= limit) break;
+          if (sub.Text && sub.FirstURL) {
+            results.push({ title: sub.Text.slice(0, 80), url: sub.FirstURL, snippet: sub.Text });
+          }
+        }
       }
     }
 

@@ -125,6 +125,7 @@ export async function buildAgentSystemPrompt(params: {
     type: 'Sequential' | 'Hierarchical' | 'Autonomous';
     role_instructions: string;
     overrideWorkers?: Array<{ id: number; name: string; description: string | null }>;
+    additionalWorkers?: Array<{ id: number; name: string; description: string | null }>;
     excludeCoworkers?: boolean;
   } | null;
   compactedHistory?: string | null;
@@ -214,6 +215,19 @@ export async function buildAgentSystemPrompt(params: {
       delegateCoworkers = contactRows
         .filter((c) => c.ask_or_delegate === 'delegate')
         .map((c) => ({ id: c.id, name: c.name, description: c.description }));
+    }
+
+    if (params.teamContext?.additionalWorkers?.length) {
+      const dedupe = (list: Array<{ id: number; name: string; description: string | null }>) => {
+        const seen = new Set<number>();
+        return list.filter((item) => {
+          if (item.id === params.agentId || seen.has(item.id)) return false;
+          seen.add(item.id);
+          return true;
+        });
+      };
+      askCoworkers = dedupe([...askCoworkers, ...params.teamContext.additionalWorkers]);
+      delegateCoworkers = dedupe([...delegateCoworkers, ...params.teamContext.additionalWorkers]);
     }
   }
 

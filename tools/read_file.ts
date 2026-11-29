@@ -23,14 +23,21 @@ const tool: ToolDefinition<typeof schema> = {
     if (stat.isDirectory()) {
       throw new Error(`Path "${input.path}" is a directory; use list instead.`);
     }
+    if (input.start_line !== undefined && input.end_line !== undefined && input.start_line > input.end_line) {
+      throw new Error(`Invalid line range: start_line (${input.start_line}) cannot exceed end_line (${input.end_line}).`);
+    }
     const raw = fs.readFileSync(absPath, 'utf-8');
-    const lines = raw.split(/\r?\n/);
+    const lines = raw.length === 0 ? [] : raw.split(/\r?\n/);
+    const totalLines = lines.length;
+    if (totalLines === 0) {
+      return { path: input.path, total_lines: 0, start_line: 0, end_line: 0, content: '' };
+    }
     const start = Math.max(1, input.start_line ?? 1);
-    const end = Math.min(lines.length, input.end_line ?? lines.length);
-    const sliced = lines.slice(start - 1, end).map((line, idx) => `${start + idx}: ${line}`);
+    const end = Math.min(totalLines, input.end_line ?? totalLines);
+    const sliced = start <= end ? lines.slice(start - 1, end).map((line, idx) => `${start + idx}: ${line}`) : [];
     return {
       path: input.path,
-      total_lines: lines.length,
+      total_lines: totalLines,
       start_line: start,
       end_line: end,
       content: sliced.join('\n').slice(0, 32000),

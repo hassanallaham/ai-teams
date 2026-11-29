@@ -19,8 +19,18 @@ const tool: ToolDefinition<typeof schema> = {
     if (!fs.existsSync(absPath)) {
       throw new Error(`File not found: ${input.path}`);
     }
+    if (fs.statSync(absPath).isDirectory()) {
+      throw new Error(`Path "${input.path}" is a directory; provide a file path.`);
+    }
     const lines = fs.readFileSync(absPath, 'utf-8').split(/\r?\n/);
-    const regex = input.is_regex ? new RegExp(input.query, 'i') : null;
+    let regex: RegExp | null = null;
+    if (input.is_regex) {
+      try {
+        regex = new RegExp(input.query, 'i');
+      } catch (err) {
+        throw new Error(`Invalid regular expression "${input.query}": ${(err as Error).message}`);
+      }
+    }
     const matches: Array<{ line: number; text: string }> = [];
 
     lines.forEach((line, idx) => {

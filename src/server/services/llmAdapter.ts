@@ -68,16 +68,24 @@ function toGeminiSchema(schema: Record<string, unknown>): Record<string, unknown
     array: Type.ARRAY,
     object: Type.OBJECT,
   };
-  const rawType = typeof schema.type === 'string' ? schema.type.toLowerCase() : 'object';
+  let working = schema;
+  if (!working.type && Array.isArray(working.anyOf)) {
+    const nonNull = (working.anyOf as Array<Record<string, unknown>>).find((s) => s.type && s.type !== 'null');
+    if (nonNull) working = { ...working, ...nonNull };
+  }
+  const rawType = typeof working.type === 'string' ? working.type.toLowerCase() : 'object';
   const mapped: Record<string, unknown> = {
     type: typeMap[rawType] || Type.OBJECT,
   };
-  if (typeof schema.description === 'string') {
-    mapped.description = schema.description;
+  if (typeof working.description === 'string') {
+    mapped.description = working.description;
   }
-  if (rawType === 'object' && schema.properties && typeof schema.properties === 'object') {
+  if (Array.isArray(working.enum) && working.enum.length > 0) {
+    mapped.enum = working.enum;
+  }
+  if (rawType === 'object' && working.properties && typeof working.properties === 'object') {
     const props: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(schema.properties as Record<string, Record<string, unknown>>)) {
+    for (const [k, v] of Object.entries(working.properties as Record<string, Record<string, unknown>>)) {
       props[k] = toGeminiSchema(v);
     }
     if (Object.keys(props).length > 0) {
@@ -86,12 +94,12 @@ function toGeminiSchema(schema: Record<string, unknown>): Record<string, unknown
       // @google/genai prohibits empty OBJECT properties; add dummy optional field if needed
       mapped.properties = { _note: { type: Type.STRING, description: 'Optional parameter' } };
     }
-    if (Array.isArray(schema.required) && schema.required.length > 0) {
-      mapped.required = schema.required;
+    if (Array.isArray(working.required) && working.required.length > 0) {
+      mapped.required = working.required;
     }
   }
-  if (rawType === 'array' && schema.items && typeof schema.items === 'object') {
-    mapped.items = toGeminiSchema(schema.items as Record<string, unknown>);
+  if (rawType === 'array' && working.items && typeof working.items === 'object') {
+    mapped.items = toGeminiSchema(working.items as Record<string, unknown>);
   }
   return mapped;
 }
@@ -137,10 +145,64 @@ async function executeMockCompletion(params: {
     params.onReasoning(reasoningNote);
   }
 
-  // Trigger simulated tool call on first turn if user explicitly asks to use a tool or coworker
+  // Trigger simulated tool call on first turn for memories_agent or explicit tool prompts
   if (!hasToolResultAlready && params.tools.length > 0) {
     const lower = promptText.toLowerCase();
     const hasTool = (name: string) => params.tools.some((t) => t.name === name);
+
+    if (params.agentName === 'memories_agent') {
+      const reqMatch = promptText.match(/Request:\s*([\s\S]*)$/i);
+      const memRequest = (reqMatch ? reqMatch[1] : promptText).trim();
+      const memLower = memRequest.toLowerCase();
+      const idMatch = memRequest.match(/#?(\d+)/);
+
+      if ((memLower.includes('delete') || memLower.includes('forget') || memLower.includes('remove')) && idMatch && hasTool('delete_memory')) {
+        return {
+          text: '',
+          reasoning: reasoningNote,
+          toolCalls: [{ id: `mock_mem_${Date.now()}`, name: 'delete_memory', arguments: { id: Number(idMatch[1]) } }],
+          promptTokens: Math.ceil(params.systemPrompt.length / 4),
+          completionTokens: 20,
+          latencyMs: Date.now() - start,
+        };
+      }
+      if ((memLower.includes('update') || memLower.includes('edit') || memLower.includes('change')) && idMatch && hasTool('update_memory')) {
+        return {
+          text: '',
+          reasoning: reasoningNote,
+          toolCalls: [{ id: `mock_mem_${Date.now()}`, name: 'update_memory', arguments: { id: Number(idMatch[1]), memo: memRequest } }],
+          promptTokens: Math.ceil(params.systemPrompt.length / 4),
+          completionTokens: 24,
+          latencyMs: Date.now() - start,
+        };
+      }
+      if ((memLower.includes('save') || memLower.includes('store') || memLower.includes('remember') || memLower.includes('add') || memLower.includes('note')) && hasTool('add_memory')) {
+        return {
+          text: '',
+          reasoning: reasoningNote,
+          toolCalls: [
+            {
+              id: `mock_mem_${Date.now()}`,
+              name: 'add_memory',
+              arguments: { category: 'general', tags: ['reminder'], memo: memRequest },
+            },
+          ],
+          promptTokens: Math.ceil(params.systemPrompt.length / 4),
+          completionTokens: 28,
+          latencyMs: Date.now() - start,
+        };
+      }
+      if (hasTool('search_memories')) {
+        return {
+          text: '',
+          reasoning: reasoningNote,
+          toolCalls: [{ id: `mock_mem_${Date.now()}`, name: 'search_memories', arguments: { limit: 10 } }],
+          promptTokens: Math.ceil(params.systemPrompt.length / 4),
+          completionTokens: 20,
+          latencyMs: Date.now() - start,
+        };
+      }
+    }
 
     if (lower.includes('list files') && hasTool('list')) {
       return {
@@ -254,12 +316,18 @@ export async function invokeLlmCompletion(params: {
       if (m.role === 'tool') {
         return {
           role: 'user',
-          parts: [{ text: `[Tool "${m.name || 'tool'}" result]:\n${m.content}` }],
+          parts: [{ text: `[Tool "${m.name || 'tool'}" result]:\n${m.content || '(empty)'}` }],
         };
       }
+      const fallbackText =
+        m.content && m.content.length > 0
+          ? m.content
+          : m.tool_calls?.length
+            ? `[Calling tool(s): ${m.tool_calls.map((t) => t.name).join(', ')}]`
+            : ' ';
       return {
         role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content || ' ' }],
+        parts: [{ text: fallbackText }],
       };
     });
 
@@ -495,10 +563,24 @@ export async function invokeLlmCompletion(params: {
     };
     if (apiKey) headers['x-api-key'] = apiKey;
 
-    const anthropicMessages = params.messages.map((m) => ({
-      role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: m.role === 'tool' ? `[Tool Result: ${m.name || 'tool'}]\n${m.content}` : m.content,
-    }));
+    const anthropicMessages = params.messages.map((m) => {
+      if (m.role === 'tool') {
+        return {
+          role: 'user',
+          content: `[Tool Result: ${m.name || 'tool'}]\n${m.content || '(empty)'}`,
+        };
+      }
+      const fallbackContent =
+        m.content && m.content.trim().length > 0
+          ? m.content
+          : m.tool_calls?.length
+            ? `[Calling tool(s): ${m.tool_calls.map((t) => t.name).join(', ')}]`
+            : ' ';
+      return {
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: fallbackContent,
+      };
+    });
 
     const body: Record<string, unknown> = {
       model: llm.llm_id,

@@ -50,19 +50,37 @@ const tool: ToolDefinition<typeof schema> = {
     assertSafeExternalUrl(input.url);
   },
   async execu(_ctx, input) {
-    const safeUrl = assertSafeExternalUrl(input.url);
-    const res = await fetch(safeUrl.toString(), {
-      headers: { 'User-Agent': 'ai-teams-agent/1.0' },
-      signal: AbortSignal.timeout(15000),
-    });
+    let currentUrl = assertSafeExternalUrl(input.url);
+    let res: Response | null = null;
+
+    for (let hop = 0; hop < 5; hop++) {
+      res = await fetch(currentUrl.toString(), {
+        headers: { 'User-Agent': 'ai-teams-agent/1.0' },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(15000),
+      });
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        if (!location) break;
+        const nextResolved = new URL(location, currentUrl).toString();
+        currentUrl = assertSafeExternalUrl(nextResolved);
+        continue;
+      }
+      break;
+    }
+
+    if (!res) {
+      throw new Error(`Failed to fetch ${currentUrl.toString()}`);
+    }
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status} ${res.statusText} fetching ${safeUrl.toString()}`);
+      throw new Error(`HTTP ${res.status} ${res.statusText} fetching ${currentUrl.toString()}`);
     }
     const contentType = res.headers.get('content-type') || '';
     const body = await res.text();
     const extracted = contentType.includes('html') ? htmlToReadable(body, input.format) : body.slice(0, 24000);
     return {
-      url: safeUrl.toString(),
+      url: currentUrl.toString(),
       status: res.status,
       content_type: contentType,
       content: extracted,

@@ -23,14 +23,21 @@ const tool: ToolDefinition<typeof schema> = {
       fs.mkdirSync(parent, { recursive: true });
     }
 
+    if (input.start_line !== undefined && input.end_line !== undefined && input.end_line < input.start_line) {
+      throw new Error(`Invalid line range: end_line (${input.end_line}) cannot be less than start_line (${input.start_line}).`);
+    }
+
     if (input.start_line !== undefined && fs.existsSync(absPath)) {
       const existing = fs.readFileSync(absPath, 'utf-8').split(/\r?\n/);
+      if (input.start_line > existing.length + 1) {
+        throw new Error(`start_line (${input.start_line}) exceeds file line count (${existing.length}).`);
+      }
       const startIdx = Math.max(0, input.start_line - 1);
-      const endIdx = input.end_line !== undefined ? Math.max(startIdx, input.end_line - 1) : startIdx;
+      const endIdx = input.end_line !== undefined ? Math.min(existing.length - 1, input.end_line - 1) : startIdx;
       const replacementLines = input.content.split(/\r?\n/);
-      existing.splice(startIdx, endIdx - startIdx + 1, ...replacementLines);
+      existing.splice(startIdx, Math.max(0, endIdx - startIdx + 1), ...replacementLines);
       fs.writeFileSync(absPath, existing.join('\n'), 'utf-8');
-      return { path: input.path, updated_lines: [input.start_line, endIdx + 1], total_lines: existing.length };
+      return { path: input.path, updated_lines: [input.start_line, Math.max(input.start_line, endIdx + 1)], total_lines: existing.length };
     }
 
     fs.writeFileSync(absPath, input.content, 'utf-8');

@@ -43,11 +43,14 @@ export function assertSafeExternalUrl(rawUrl: string): URL {
     throw new Error(`Blocked URL scheme "${parsed.protocol}". Only http: and https: are allowed.`);
   }
 
-  const host = parsed.hostname.toLowerCase();
+  const rawHost = parsed.hostname.toLowerCase();
+  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+
   if (
     host === 'localhost' ||
     host === '127.0.0.1' ||
     host === '::1' ||
+    host === '0:0:0:0:0:0:0:1' ||
     host === '0.0.0.0' ||
     host.endsWith('.local') ||
     host.endsWith('.internal')
@@ -67,6 +70,20 @@ export function assertSafeExternalUrl(rawUrl: string): URL {
       (a === 192 && b === 168)
     ) {
       throw new Error(`Blocked private or link-local IP address "${host}".`);
+    }
+  } else if (net.isIPv6(host)) {
+    if (
+      host === '::' ||
+      host === '::1' ||
+      host.startsWith('fe80:') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('::ffff:127.') ||
+      host.startsWith('::ffff:10.') ||
+      host.startsWith('::ffff:192.168.') ||
+      host.startsWith('::ffff:169.254.')
+    ) {
+      throw new Error(`Blocked private or loopback IPv6 address "${host}".`);
     }
   }
 

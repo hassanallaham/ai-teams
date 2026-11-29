@@ -20,6 +20,9 @@ const tool: ToolDefinition<typeof schema> = {
     if (!fs.existsSync(absPath)) {
       throw new Error(`File not found: ${input.path}`);
     }
+    if (fs.statSync(absPath).isDirectory()) {
+      throw new Error(`Path "${input.path}" is a directory; provide a file path.`);
+    }
     const original = fs.readFileSync(absPath, 'utf-8');
     if (!original.includes(input.find)) {
       return { path: input.path, replacements: 0, message: 'Target text not found in file.' };

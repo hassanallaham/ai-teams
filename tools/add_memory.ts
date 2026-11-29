@@ -15,7 +15,7 @@ const tool: ToolDefinition<typeof schema> = {
   inputsSchema: schema,
   require_approval: false,
   async execu(ctx, input) {
-    const ownerAgentId = input.target_agent_id ?? ctx.agentId;
+    const ownerAgentId = ctx.agentName === 'memories_agent' && input.target_agent_id ? input.target_agent_id : ctx.agentId;
     const tagsJson = JSON.stringify(input.tags ?? []);
     const [id] = await db('memories').insert({
       agent: ownerAgentId,

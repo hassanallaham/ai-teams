@@ -36,6 +36,9 @@ const tool: ToolDefinition<typeof schema> = {
     if (!fs.existsSync(absDir)) {
       throw new Error(`Directory not found: ${input.path}`);
     }
+    if (!fs.statSync(absDir).isDirectory()) {
+      throw new Error(`Path "${input.path}" is not a directory; use read_file instead.`);
+    }
     const items = walkDir(absDir, absDir, input.recursive);
     return { path: input.path, count: items.length, entries: items };
   },

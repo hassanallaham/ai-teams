@@ -1,3 +1,4 @@
+import fs from 'fs';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { z } from 'zod';
@@ -19,13 +20,20 @@ const tool: ToolDefinition<typeof schema> = {
   require_approval: true,
   async pre(ctx, input) {
     if (input.cwd) {
-      resolveWorkspacePath(ctx.workspaceRoot, input.cwd);
+      const dir = resolveWorkspacePath(ctx.workspaceRoot, input.cwd);
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+        throw new Error(`Working directory not found or not a directory: ${input.cwd}`);
+      }
     }
   },
   async execu(ctx, input) {
     const resolvedCwd = input.cwd
       ? resolveWorkspacePath(ctx.workspaceRoot, input.cwd)
       : resolveWorkspacePath(ctx.workspaceRoot, '.');
+
+    if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
+      throw new Error(`Working directory not found or not a directory: ${input.cwd || '.'}`);
+    }
 
     try {
       const { stdout, stderr } = await execFileAsync('bash', ['-lc', input.command], {

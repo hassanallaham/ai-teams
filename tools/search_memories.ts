@@ -16,7 +16,7 @@ const tool: ToolDefinition<typeof schema> = {
   inputsSchema: schema,
   require_approval: false,
   async execu(ctx, input) {
-    const ownerAgentId = input.target_agent_id ?? ctx.agentId;
+    const ownerAgentId = ctx.agentName === 'memories_agent' && input.target_agent_id ? input.target_agent_id : ctx.agentId;
     let query = db('memories').where({ agent: ownerAgentId }).whereNull('deleted_at');
 
     if (input.category) {
@@ -31,16 +31,26 @@ const tool: ToolDefinition<typeof schema> = {
       });
     }
 
-    const rows = await query.orderBy('updated_at', 'desc').limit(input.limit ?? 10);
+    const fetchLimit = input.tag ? Math.min(200, (input.limit ?? 10) * 5) : (input.limit ?? 10);
+    const rows = await query.orderBy('updated_at', 'desc').limit(fetchLimit);
+
+    const parsedRows = rows.map((r) => ({
+      id: r.id,
+      category: r.category,
+      tags: JSON.parse(r.tags || '[]') as string[],
+      memo: r.memo,
+      updated_at: r.updated_at,
+    }));
+
+    const filtered = input.tag
+      ? parsedRows
+          .filter((r) => r.tags.some((t) => t.toLowerCase() === input.tag!.toLowerCase()))
+          .slice(0, input.limit ?? 10)
+      : parsedRows;
+
     return {
-      count: rows.length,
-      memories: rows.map((r) => ({
-        id: r.id,
-        category: r.category,
-        tags: JSON.parse(r.tags || '[]'),
-        memo: r.memo,
-        updated_at: r.updated_at,
-      })),
+      count: filtered.length,
+      memories: filtered,
     };
   },
 };
